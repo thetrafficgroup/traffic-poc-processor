@@ -1193,7 +1193,6 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
     # with no giant mp4v intermediate and no post-transcode.
     video_writer = None
     if generate_video_output and output_video_path:
-        orig_fps = int(cap.get(cv2.CAP_PROP_FPS)) or 15
         orig_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         orig_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
@@ -1205,13 +1204,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
             height = int(height * scale_factor)
             print(f"📉 Scaling ATR output resolution to {width}x{height} for compression")
 
-        # Cap FPS for additional compression.
-        output_fps = min(orig_fps, 15)  # Cap at 15 FPS for traffic analysis
-        if output_fps != orig_fps:
-            print(f"📉 Reducing ATR output FPS from {orig_fps} to {output_fps} for compression")
-
-        video_writer = FFmpegH264Writer(output_video_path, output_fps, width, height,
-                                        crf=26, preset="veryfast")
+        video_writer = FFmpegH264Writer(output_video_path, fps, width, height,
+                                        crf=26, preset="veryfast", max_fps=15)
         if not video_writer.isOpened():
             print("❌ Could not initialize ATR H.264 video writer (ffmpeg/libx264 unavailable)")
             video_writer = None

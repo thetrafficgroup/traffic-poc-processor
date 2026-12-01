@@ -912,13 +912,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
             height = int(height * scale_factor)
             print(f"📉 Scaling output resolution to {width}x{height} for compression")
 
-        # Cap FPS for additional compression.
-        output_fps = min(fps, 15)  # Cap at 15 FPS for traffic analysis
-        if output_fps != fps:
-            print(f"📉 Reducing output FPS from {fps} to {output_fps} for compression")
-
-        video_writer = FFmpegH264Writer(output_video_path, output_fps, width, height,
-                                        crf=26, preset="veryfast")
+        video_writer = FFmpegH264Writer(output_video_path, fps, width, height,
+                                        crf=26, preset="veryfast", max_fps=15)
         if not video_writer.isOpened():
             print("❌ Could not initialize TMC H.264 video writer (ffmpeg/libx264 unavailable)")
             video_writer = None
