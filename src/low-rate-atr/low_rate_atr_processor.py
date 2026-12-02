@@ -193,12 +193,11 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
     # source resolution; FFmpegH264Writer resizes to even dims if needed).
     video_writer = None
     if generate_video_output and output_video_path:
-        fps = int(cap.get(cv2.CAP_PROP_FPS)) or 15
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         video_writer = FFmpegH264Writer(output_video_path, fps, width, height,
-                                        crf=26, preset="veryfast")
+                                        crf=26, preset="veryfast", max_fps=15)
         if not video_writer.isOpened():
             print("❌ Could not initialize low-rate ATR H.264 video writer (ffmpeg/libx264 unavailable)")
             video_writer = None
