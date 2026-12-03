@@ -429,6 +429,15 @@ REBIRTH_MIN_ROAD_LUMA = 20
 # native size lost 7-24% of vehicles, and at streetlit night (MASS 21:00, 22:15) the area vote
 # turned headlight-swollen boxes into single-unit trucks (round 2, 2026-11-17).
 DAY_MIN_ROAD_LUMA = 50
+# A long truck crawling or stopped on the finish line gets new track ids as the detector switches
+# between cab, container and whole-rig boxes; each new id is born on the line and counts again
+# (Broening 1039: one container rig counted 6x, 2026-12-03). A track born on the line whose box sits
+# inside a counted track that is still matched at or after that crossing is the same vehicle.
+# Offline replay: 7/7 merges right on Broening, none on 16 MD43/MASS/NH/1035/1036 bins. Holding the
+# counted track 0.5-2 s past its last match merged distinct vehicles elsewhere (~38% wrong), and
+# fragments measured >= 0.87 overlap vs <= 0.72 for distinct vehicles.
+SAME_VEHICLE_MERGE_ENABLED = os.environ.get("ATR_SAME_VEHICLE_MERGE", "1") == "1"
+SAME_VEHICLE_OVERLAP_THRESH = 0.85  # of the smaller box
 
 
 def _track_velocity(positions):
@@ -980,6 +989,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
     counted_ids = set()
     previous_positions = {}
     last_known_lane = {}
+    born_on_line_by_id = {}
+    counted_box_by_id = {}  # counted track -> (last matched bbox, frame), for the same-vehicle merge
     recently_counted_bboxes = []  # [(bbox_tuple, frame_count)] for overlap dedup
     recently_counted_positions = []  # [(lane_id, cx, cy, frame_count)] for position dedup
     recently_counted_tracks = []  # [(object_id, lane_id, bbox, velocity, frame_count)] for re-birth dedup
@@ -1160,21 +1171,59 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         if minute_tracker:
             minute_tracker.process_vehicle_detection(frame_count, objectID, final_class_name, lane_id)
 
-        # Clean up per-track state for counted vehicle to free memory
-        max_axle_count_by_id.pop(objectID, None)  # Clean up axle data too
-        axle_history_by_id.pop(objectID, None)
-        class_score_by_id.pop(objectID, None)
-        challenger_run_by_id.pop(objectID, None)
-        articulated_subtype_by_id.pop(objectID, None)
-        class_area_score_by_id.pop(objectID, None)
+        _drop_track_state(objectID)
         debug_emitter._emit({"event": "count_booked", "object_id": int(objectID), "frame": int(frame_count),
                              "timestamp_seconds": round(frame_count / fps, 3) if fps else None,
                              "lane_id": lane_id, "final_class_name": final_class_name})
         return final_class_name
 
+    def _drop_track_state(objectID):
+        max_axle_count_by_id.pop(objectID, None)
+        axle_history_by_id.pop(objectID, None)
+        class_score_by_id.pop(objectID, None)
+        challenger_run_by_id.pop(objectID, None)
+        articulated_subtype_by_id.pop(objectID, None)
+        class_area_score_by_id.pop(objectID, None)
+
+    def _note_track_box(objectID, bbox, frame_count):
+        if objectID in counted_box_by_id:
+            counted_box_by_id[objectID] = (tuple(bbox), frame_count)
+        elif objectID not in born_on_line_by_id and finish_linestring is not None:
+            born_on_line_by_id[objectID] = shapely_box(*bbox).intersects(finish_linestring)
+
+    def _register_count(objectID, bbox, frame_count):
+        """Counted tracks this new count may duplicate. Whether one of them is still matched at or
+        after this crossing is only known later, so the merge is decided at booking."""
+        candidates = ()
+        if born_on_line_by_id.pop(objectID, False) and SAME_VEHICLE_MERGE_ENABLED and bbox is not None:
+            cur = shapely_box(*bbox)
+            for oid, (box, _) in counted_box_by_id.items():
+                ref = shapely_box(*box)
+                m = min(cur.area, ref.area)
+                if m > 0 and cur.intersection(ref).area / m >= SAME_VEHICLE_OVERLAP_THRESH:
+                    candidates += (oid,)
+        if bbox is not None:
+            counted_box_by_id[objectID] = (tuple(bbox), frame_count)
+        # The tracker drops a track after 15 missed frames, so these can no longer be matched again.
+        for oid in [o for o, (_, f) in counted_box_by_id.items() if frame_count - f > _late_class_frames + 5 * fps]:
+            del counted_box_by_id[oid]
+        return candidates
+
+    def _same_vehicle_live(candidates, cross_frame):
+        return any(counted_box_by_id.get(oid, (None, -1))[1] >= cross_frame for oid in candidates)
+
+    def _merge_count(objectID, lane_id, frame_count):
+        lane_counts[lane_id] -= 1
+        _drop_track_state(objectID)
+        debug_emitter._emit({"event": "count_merged_same_vehicle", "object_id": int(objectID),
+                             "frame": int(frame_count), "lane_id": lane_id})
+
     def _flush_bookings(now_frame):
         while pending_bookings and (now_frame is None or pending_bookings[0][0] <= now_frame):
-            _, oid, lane, cross_frame, cls_at_line, day = pending_bookings.popleft()
+            _, oid, lane, cross_frame, cls_at_line, day, same_vehicle = pending_bookings.popleft()
+            if _same_vehicle_live(same_vehicle, cross_frame):
+                _merge_count(oid, lane, cross_frame)
+                continue
             scores = class_area_score_by_id.get(oid) if day else None
             _book_count(oid, lane, cross_frame, max(scores, key=scores.get) if scores else cls_at_line)
 
@@ -1489,6 +1538,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                         bbox = matched_detection[:4]
                         if len(matched_detection) > 6:
                             wheels_x, wheels_y = matched_detection[5], matched_detection[6]
+                        _note_track_box(objectID, bbox, frame_count)
 
                     # Detect axles for trucks (accumulate max across frames)
                     # Sample every 5 frames to reduce computation while maintaining accuracy
@@ -1649,8 +1699,11 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                                     (lane_id, int(crossing_point[0]), int(crossing_point[1]), frame_count)
                                 )
 
+                                same_vehicle = _register_count(objectID, bbox, frame_count)
                                 if _late_class_frames > 0:
-                                    pending_bookings.append((frame_count + _late_class_frames, objectID, lane_id, frame_count, class_name, road_luma.day))
+                                    pending_bookings.append((frame_count + _late_class_frames, objectID, lane_id, frame_count, class_name, road_luma.day, same_vehicle))
+                                elif _same_vehicle_live(same_vehicle, frame_count):
+                                    _merge_count(objectID, lane_id, frame_count)
                                 else:
                                     final_class_name = _book_count(objectID, lane_id, frame_count, class_name)
                                 del previous_positions[objectID]
@@ -1892,6 +1945,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                     bbox = matched_detection[:4]
                     if len(matched_detection) > 6:
                         wheels_x, wheels_y = matched_detection[5], matched_detection[6]
+                    _note_track_box(objectID, bbox, frame_count)
 
                 # Detect axles for trucks (accumulate max across frames) - normal mode
                 # Sample every 5 frames to reduce computation while maintaining accuracy
@@ -2052,8 +2106,11 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                                 (lane_id, int(crossing_point[0]), int(crossing_point[1]), frame_count)
                             )
 
+                            same_vehicle = _register_count(objectID, bbox, frame_count)
                             if _late_class_frames > 0:
-                                pending_bookings.append((frame_count + _late_class_frames, objectID, lane_id, frame_count, class_name, road_luma.day))
+                                pending_bookings.append((frame_count + _late_class_frames, objectID, lane_id, frame_count, class_name, road_luma.day, same_vehicle))
+                            elif _same_vehicle_live(same_vehicle, frame_count):
+                                _merge_count(objectID, lane_id, frame_count)
                             else:
                                 final_class_name = _book_count(objectID, lane_id, frame_count, class_name)
                             del previous_positions[objectID]
