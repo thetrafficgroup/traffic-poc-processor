@@ -430,12 +430,10 @@ REBIRTH_MIN_ROAD_LUMA = 20
 # turned headlight-swollen boxes into single-unit trucks (round 2, 2026-11-17).
 DAY_MIN_ROAD_LUMA = 50
 # A long truck crawling or stopped on the finish line gets new track ids as the detector switches
-# between cab, container and whole-rig boxes; each new id is born on the line and counts again
-# (Broening 1039: one container rig counted 6x, 2026-12-03). A track born on the line whose box sits
-# inside a counted track that is still matched at or after that crossing is the same vehicle.
-# Offline replay: 7/7 merges right on Broening, none on 16 MD43/MASS/NH/1035/1036 bins. Holding the
-# counted track 0.5-2 s past its last match merged distinct vehicles elsewhere (~38% wrong), and
-# fragments measured >= 0.87 overlap vs <= 0.72 for distinct vehicles.
+# between cab, container and whole-rig boxes; each new id is born on the line and counts again.
+# A track born on the line whose box sits inside a counted track still matched at or after that
+# crossing is the same vehicle. No time hold past the last match: any hold merged distinct vehicles
+# on free-flowing cameras. 0.85 sits between fragments (>= 0.87) and distinct vehicles (<= 0.72).
 SAME_VEHICLE_MERGE_ENABLED = os.environ.get("ATR_SAME_VEHICLE_MERGE", "1") == "1"
 SAME_VEHICLE_OVERLAP_THRESH = 0.85  # of the smaller box
 
