@@ -430,14 +430,44 @@ REBIRTH_MIN_ROAD_LUMA = 20
 # turned headlight-swollen boxes into single-unit trucks (round 2, 2026-11-17).
 DAY_MIN_ROAD_LUMA = 50
 # A long truck crawling or stopped on the finish line gets new track ids as the detector switches
-# between cab, container and whole-rig boxes; each new id is born on the line and counts again
-# (Broening 1039: one container rig counted 6x, 2026-12-03). A track born on the line whose box sits
-# inside a counted track that is still matched at or after that crossing is the same vehicle.
-# Offline replay: 7/7 merges right on Broening, none on 16 MD43/MASS/NH/1035/1036 bins. Holding the
-# counted track 0.5-2 s past its last match merged distinct vehicles elsewhere (~38% wrong), and
-# fragments measured >= 0.87 overlap vs <= 0.72 for distinct vehicles.
+# between cab, container and whole-rig boxes; each new id is born on the line and counts again.
+# A track born on the line whose box sits inside a counted track still matched at or after that
+# crossing is the same vehicle. No time hold past the last match: any hold merged distinct vehicles
+# on free-flowing cameras. 0.85 sits between fragments (>= 0.87) and distinct vehicles (<= 0.72).
 SAME_VEHICLE_MERGE_ENABLED = os.environ.get("ATR_SAME_VEHICLE_MERGE", "1") == "1"
 SAME_VEHICLE_OVERLAP_THRESH = 0.85  # of the smaller box
+# Count gates (round 2026-12-10, rear_training/r1120_train/algo_1210): a line touch is held back, and
+# counts on a later frame only if the gate clears while the box still touches the line.
+# - Static repeat: a box that never moved, on the spot where 3+ other never-moving tracks touched the line
+#   in the last minute, is a phantom (Broening Test7: one empty-road box counted 58 times in 7 min).
+# - Frame edge: a box cut by the frame border has no reliable bottom-centre (near-camera trucks, corner phantoms).
+# - Direction: each lane learns its travel direction from tracks that crossed; a track whose last second of
+#   motion runs against it is oncoming traffic or a track that switched vehicles (I-695 night: far-roadway
+#   headlights, +64% -> +2%). The last second, not the whole track, so a switched track is judged on the
+#   vehicle now at the line.
+STATIC_REPEAT_MIN = int(os.environ.get("ATR_STATIC_REPEAT", "3"))  # 0 = off
+STATIC_SPAN_PX = 40
+STATIC_WINDOW_S = 60
+STATIC_IOU = 0.6
+EDGE_DEFER_ENABLED = os.environ.get("ATR_EDGE_DEFER", "1") == "1"
+EDGE_MARGIN_PX = 2
+DIRECTION_CHECK_ENABLED = os.environ.get("ATR_DIRECTION_CHECK", "1") == "1"
+DIRECTION_WINDOW_S = 1.0
+DIRECTION_MIN_MOVE_H = 0.5   # box heights of motion before a direction is judged or learned
+DIRECTION_MIN_SAMPLES = 5
+DIRECTION_SAMPLES = 50
+
+
+def _box_iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter + 1e-9)
+
+
+def _clipped_by_frame(bbox, frame_shape):
+    m = EDGE_MARGIN_PX
+    return bbox[0] <= m or bbox[1] <= m or bbox[2] >= frame_shape[1] - m or bbox[3] >= frame_shape[0] - m
 
 
 def _track_velocity(positions):
@@ -991,6 +1021,9 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
     last_known_lane = {}
     born_on_line_by_id = {}
     counted_box_by_id = {}  # counted track -> (last matched bbox, frame), for the same-vehicle merge
+    motion_by_id = {}       # track -> birth anchor, max span, last frame, last second of anchors (count gates)
+    still_box_by_id = {}    # never-moved track -> (box, frame) at its first line touch (static-repeat gate)
+    lane_dirs = {}          # lane -> recent unit travel directions (direction gate)
     recently_counted_bboxes = []  # [(bbox_tuple, frame_count)] for overlap dedup
     recently_counted_positions = []  # [(lane_id, cx, cy, frame_count)] for position dedup
     recently_counted_tracks = []  # [(object_id, lane_id, bbox, velocity, frame_count)] for re-birth dedup
@@ -1185,7 +1218,70 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         articulated_subtype_by_id.pop(objectID, None)
         class_area_score_by_id.pop(objectID, None)
 
+    def _note_motion(objectID, bbox, frame_count):
+        ax, ay = (float(bbox[0]) + float(bbox[2])) / 2, float(bbox[3])
+        m = motion_by_id.get(objectID)
+        if m is None:
+            m = motion_by_id[objectID] = {"birth": (ax, ay), "span": 0.0, "last": frame_count, "recent": deque()}
+        m["span"] = max(m["span"], ((ax - m["birth"][0]) ** 2 + (ay - m["birth"][1]) ** 2) ** 0.5)
+        m["last"] = frame_count
+        m["recent"].append((frame_count, ax, ay))
+        while m["recent"][0][0] < frame_count - DIRECTION_WINDOW_S * (fps or 10):
+            m["recent"].popleft()
+        if frame_count % max(1, int(fps or 10)) == 0:
+            horizon = frame_count - STATIC_WINDOW_S * (fps or 10)
+            for oid in [o for o, v in motion_by_id.items() if v["last"] < horizon]:
+                del motion_by_id[oid]
+            for oid in [o for o, (_, f) in still_box_by_id.items() if f < horizon]:
+                del still_box_by_id[oid]
+
+    def _track_span(objectID):
+        m = motion_by_id.get(objectID)
+        return m["span"] if m else 0.0
+
+    def _is_static_repeat(objectID, bbox, frame_count):
+        if _track_span(objectID) >= STATIC_SPAN_PX:
+            return False
+        b = tuple(float(v) for v in bbox)
+        prior = sum(1 for o, (pb, pf) in still_box_by_id.items()
+                    if o != objectID and frame_count - pf <= STATIC_WINDOW_S * (fps or 10)
+                    and _track_span(o) < STATIC_SPAN_PX and _box_iou(pb, b) > STATIC_IOU)
+        still_box_by_id.setdefault(objectID, (b, frame_count))
+        return prior >= STATIC_REPEAT_MIN
+
+    def _moving_against_lane(objectID, lane_id, bbox):
+        m = motion_by_id.get(objectID)
+        if not m or len(m["recent"]) < 2:
+            return False
+        (_, x0, y0), (_, x1, y1) = m["recent"][0], m["recent"][-1]
+        dx, dy = x1 - x0, y1 - y0
+        n = (dx * dx + dy * dy) ** 0.5
+        if n < DIRECTION_MIN_MOVE_H * max(1.0, float(bbox[3]) - float(bbox[1])):
+            return False
+        ref = lane_dirs.setdefault(lane_id, [])
+        if len(ref) >= DIRECTION_MIN_SAMPLES:
+            mx = float(np.median([r[0] for r in ref]))
+            my = float(np.median([r[1] for r in ref]))
+            if dx * mx + dy * my < 0:
+                return True
+        ref.append((dx / n, dy / n))
+        del ref[:-DIRECTION_SAMPLES]
+        return False
+
+    def _count_gate(objectID, bbox, lane_id, frame_shape, frame_count):
+        """Why this line touch must wait (None = it may count). Order matters: the gates learn as they run."""
+        if bbox is None:
+            return None
+        if STATIC_REPEAT_MIN and _is_static_repeat(objectID, bbox, frame_count):
+            return "static_repeat"
+        if EDGE_DEFER_ENABLED and _clipped_by_frame(bbox, frame_shape):
+            return "frame_edge"
+        if DIRECTION_CHECK_ENABLED and _moving_against_lane(objectID, lane_id, bbox):
+            return "against_lane"
+        return None
+
     def _note_track_box(objectID, bbox, frame_count):
+        _note_motion(objectID, bbox, frame_count)
         if objectID in counted_box_by_id:
             counted_box_by_id[objectID] = (tuple(bbox), frame_count)
         elif objectID not in born_on_line_by_id and finish_linestring is not None:
@@ -1640,6 +1736,12 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                         final_class_name = class_name
 
                         if crossed:
+                            gate = _count_gate(objectID, bbox, lane_id, frame.shape, frame_count)
+                            if gate:
+                                crossed = False
+                                cross_reason = f"held_{gate}"
+
+                        if crossed:
                             # Dedup layer 1: bbox overlap (when bbox available)
                             if bbox is not None:
                                 current_poly = shapely_box(bbox[0], bbox[1], bbox[2], bbox[3])
@@ -2045,6 +2147,12 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                     dedup_dominated = False
                     dedup_layer = None
                     final_class_name = class_name
+
+                    if crossed:
+                        gate = _count_gate(objectID, bbox, lane_id, frame.shape, frame_count)
+                        if gate:
+                            crossed = False
+                            cross_reason = f"held_{gate}"
 
                     if crossed:
                         # Dedup layer 1: bbox overlap (when bbox available)
