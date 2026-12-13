@@ -120,6 +120,14 @@ def _process_video_job(event, bucket, video_key, video_uuid, lines_data, model_k
         except Exception:
             print("ℹ️ No rear model found, skipping orientation auto-detection")
 
+    clip_model_path = None
+    if study_type.upper() == "TMC":
+        try:
+            clip_model_path = download_s3_file(bucket, "models/clip_vehicle_vitl14.pt", "clip_vehicle_vitl14.pt")
+            print(f"✅ Vehicle CLIP model downloaded: {clip_model_path}")
+        except Exception:
+            print("ℹ️ No vehicle CLIP model found, TMC classes stay the detector's")
+
     def progress_callback(progress_data):
         send_sqs_message(queue_url, {
             "videoUuid": video_uuid,
@@ -165,7 +173,8 @@ def _process_video_job(event, bucket, video_key, video_uuid, lines_data, model_k
         pedestrian_model_path=ped_model_path,
         truck_classifier_model_path=truck_classifier_model_path,
         rear_model_path=rear_model_path,
-        axle_detector_model_path=axle_detector_model_path
+        axle_detector_model_path=axle_detector_model_path,
+        clip_model_path=clip_model_path,
     )
 
     # CRITICAL: Clean up input video file to prevent disk accumulation

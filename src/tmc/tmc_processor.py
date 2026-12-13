@@ -18,7 +18,7 @@ from utils.overlap_detection import (
     soft_nms, detect_occlusions, adjust_confidence_for_occlusion,
     TrackInterpolator, post_process_detections, analyze_overlap_patterns
 )
-from utils.minute_tracker import MinuteTracker, apportion
+from utils.minute_tracker import MinuteTracker, apportion, recompute_totals
 from utils.frame_utils import calculate_frame_ranges_from_seconds, validate_trim_periods, compute_img_size
 from utils.ffmpeg_writer import FFmpegH264Writer
 from utils.background_model import BackgroundProvider, model_wants_background
@@ -26,6 +26,8 @@ from utils.axle_count_classifier import format_display_label
 from crosswalk.crosswalk_processor import CrosswalkProcessor
 from crosswalk.crosswalk_minute_tracker import CrosswalkMinuteTracker
 from pedestrian.pedestrian_processor import PedestrianProcessor
+from tmc.attribution import TrackHistory, recover_unattributed
+from utils.vehicle_clip import VehicleClip, VehicleCrops, clip_override
 
 CONF_THRESHOLD = 0.15
 IOU_THRESHOLD = 0.2
@@ -100,6 +102,7 @@ _H1_DEAD_FRAMES = int(os.environ.get("TMC_H1_DEAD_FRAMES", "30"))
 _H1_MIN_SPEED_PX = float(os.environ.get("TMC_H1_MIN_SPEED_PX", "1.0"))
 _H1_LAST = {}  # obj_id -> (prev_frame, prev_wx, prev_wy, frame, wx, wy)
 _H1_RECOVERED = 0  # movements recovered in the current video, for the results payload
+_HISTORY = None  # TrackHistory of the current video, read by recover_unattributed at the end
 
 # Attribution estimate: a track that entered but was never attributed a movement
 # is mostly a REAL vehicle we detected and failed to place. Over 15 GT hours that
@@ -438,7 +441,7 @@ def process_single_detection(
     entry_counted_ids, crossed_lines_by_id, crossing_timestamps,
     turn_types_by_id, detected_classes, class_counts_by_id,
     LINES, is_entering_fn, classify_turn_fn,
-    track_interpolator=None, counts=None,
+    track_interpolator=None, counts=None, size=None,
 ):
     """
     Process a single detection through TMC turn logic.
@@ -458,7 +461,12 @@ def process_single_detection(
         is_entering_fn: Function to check if entering from outside
         classify_turn_fn: Function to classify turn type
         track_interpolator: Optional track interpolator for centroid tracking
+        size: Optional (width, height) of the box, for the end-of-video fragment pairing
     """
+    if _HISTORY is not None:
+        _HISTORY.observe(obj_id, current_frame, cx, cy, wx, wy, *(size or (0, 0)))
+        crossings_before = len(crossing_timestamps.get(obj_id, ()))
+
     # Store class for this object ID (first detection wins)
     if obj_id not in class_counts_by_id:
         class_counts_by_id[obj_id] = class_name
@@ -566,6 +574,9 @@ def process_single_detection(
                     if turn_type != 'invalid' and turn_type != 'unknown':
                         turn_types_by_id[obj_id] = turn_type
 
+    if _HISTORY is not None and len(crossing_timestamps.get(obj_id, ())) != crossings_before:
+        _HISTORY.crossed(obj_id, current_frame, cx, cy)
+
     # Always update previous positions
     prev_centroids[obj_id] = (cx, cy)
     prev_wheels[obj_id] = (wx, wy)
@@ -579,7 +590,7 @@ def process_single_detection(
         _H1_LAST[obj_id] = (previous[3:] if previous else latest) + latest
 
 
-def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None, progress_callback=None, minute_batch_callback=None, generate_video_output=False, output_video_path=None, trim_periods=None, pedestrian_model_path=None, truck_classifier_model_path=None, axle_detector_model_path=None):
+def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None, progress_callback=None, minute_batch_callback=None, generate_video_output=False, output_video_path=None, trim_periods=None, pedestrian_model_path=None, truck_classifier_model_path=None, axle_detector_model_path=None, clip_model_path=None):
     """
     Process video for TMC (Turning Movement Count) analysis with optional trimming.
 
@@ -595,6 +606,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
         trim_periods: Optional list of trim periods in seconds [{"start": 3600, "end": 10800}, ...]
         pedestrian_model_path: Optional path to pedestrian/bicycle YOLO model
         axle_detector_model_path: Optional path to wheel/axle detector model for FHWA classification
+        clip_model_path: Optional path to the vehicle CLIP weights (utils/vehicle_clip.py)
 
     Returns:
         Dictionary with processing results (includes crosswalk data if applicable)
@@ -659,6 +671,17 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
         from utils.axle_count_classifier import AxleCountClassifier
         axle_classifier = AxleCountClassifier(axle_detector_model_path)
 
+    vehicle_clip = None
+    if clip_model_path:
+        try:
+            vehicle_clip = VehicleClip(clip_model_path)
+            print(f"✅ Vehicle CLIP loaded: {clip_model_path} ({vehicle_clip.device})")
+        except Exception as e:
+            print(f"⚠️ Vehicle CLIP unavailable, filed classes stay the detector's: {e}")
+    vehicle_crops = VehicleCrops(settle_frames=max(300, int(6 * fps))) if vehicle_clip else None
+    clip_probs = {}     # filed track -> {class: CLIP probability}
+    pending_crops = {}  # filed track -> [jpeg], waiting for a full CLIP batch
+
     # CRITICAL: Strip crosswalks from LINES_DATA before line-parsing loop.
     # The crosswalks key contains an array, not a dict with pt1/pt2.
     # Leaving it would crash with TypeError in the loop below.
@@ -683,8 +706,9 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     # Endpoints only, never the intermediate bend vertices: including them would drag
     # the centre toward whichever approach was drawn with more vertices and silently
     # change the gate for every already-processed study.
-    global _INTERSECTION_CENTER, _ENTRY_EVENTS, _MIN_DISPLACEMENT_PX, _FIRST_POS, _H1_LAST, _H1_RECOVERED, _DEDUP_FRAMES
+    global _INTERSECTION_CENTER, _ENTRY_EVENTS, _MIN_DISPLACEMENT_PX, _FIRST_POS, _H1_LAST, _H1_RECOVERED, _DEDUP_FRAMES, _HISTORY
     _ENTRY_EVENTS = []
+    _HISTORY = TrackHistory(fps)
     _FIRST_POS = {}
     _H1_LAST = {}
     _H1_RECOVERED = 0
@@ -730,6 +754,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     
     # Track vehicles that have been processed by minute tracker
     minute_processed_vehicles = set()
+    filed_vehicles = []  # (frame, id, class, origin, turn) as handed to the minute tracker
 
     def get_centroid(box):
         x1, y1, x2, y2 = box
@@ -812,6 +837,9 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                 crossing_timestamps[vehicle_id][0][0].upper(),
                 turn_types_by_id[vehicle_id],
             )
+            filed_vehicles.append((frame_no, vehicle_id, vehicle_class,
+                                   crossing_timestamps[vehicle_id][0][0].upper(),
+                                   turn_types_by_id[vehicle_id]))
 
             # Clean up axle data for this vehicle to free memory
             max_axle_count_by_id.pop(vehicle_id, None)
@@ -831,6 +859,19 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
         )
         flush_minute_vehicles(last_frame)
         return recovered
+
+    def classify_settled_crops(frame_no, final=False):
+        """Run CLIP on the crops of filed tracks that can no longer change, a batch at a time."""
+        if vehicle_crops is None:
+            return
+        done = vehicle_crops.pop_all() if final else vehicle_crops.pop_settled(frame_no)
+        pending_crops.update({tid: jpegs for tid, jpegs in done.items() if tid in minute_processed_vehicles})
+        if pending_crops and (final or sum(len(j) for j in pending_crops.values()) >= 64):
+            try:
+                clip_probs.update(vehicle_clip.class_probs(pending_crops))
+            except Exception as e:
+                print(f"⚠️ Vehicle CLIP batch failed, those vehicles keep the detector's class: {e}")
+            pending_crops.clear()
 
 
     # Video capture already initialized above for model manager
@@ -870,8 +911,9 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
         else:
             print(f"✅ Using provided video_uuid: {video_uuid}")
             
-        minute_tracker = MinuteTracker(fps, video_uuid, minute_batch_callback,
-                                       defer_batches=_IMPUTE_ON)
+        # Every minute is held to the end: the CLIP class check and recover_unattributed rewrite rows
+        # that the line logic filed long before the video ends.
+        minute_tracker = MinuteTracker(fps, video_uuid, minute_batch_callback, defer_batches=True)
         print(f"📊 Enhanced minute tracking enabled for video {video_uuid}")
 
     # Initialize pedestrian/bicycle processor if crosswalks are configured
@@ -1109,6 +1151,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                     boxes = results[0].boxes.xyxy.cpu().numpy()
                     classes = results[0].boxes.cls.cpu().numpy()
                     scores = results[0].boxes.conf.cpu().numpy()
+                    if vehicle_crops is not None:
+                        vehicle_crops.add(current_frame, frame, ids, boxes, scores)
 
                     # OPTIMIZATION: Only run expensive overlap detection on busy frames every 3 frames
                     # This reduces processing time by ~40% with minimal accuracy impact
@@ -1177,6 +1221,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                             turn_types_by_id, detected_classes, class_counts_by_id,
                             LINES, is_entering_from_outside, classify_turn_from_lines,
                             track_interpolator, counts=counts,
+                            size=(float(box[2] - box[0]), float(box[3] - box[1])),
                         )
 
                 # Pedestrian/bicycle model inference (delegated to PedestrianProcessor)
@@ -1279,6 +1324,9 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                     crossed_lines_by_id, turn_types_by_id, classify_turn_from_lines,
                 )
                 flush_minute_vehicles(current_frame)
+                if current_frame % 150 == 0:
+                    classify_settled_crops(current_frame)
+                    _HISTORY.settle(current_frame)
 
                 # Progress tracking
                 current_frame += 1
@@ -1318,6 +1366,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                 boxes = results[0].boxes.xyxy.cpu().numpy()
                 classes = results[0].boxes.cls.cpu().numpy()
                 scores = results[0].boxes.conf.cpu().numpy()
+                if vehicle_crops is not None:
+                    vehicle_crops.add(current_frame, frame, ids, boxes, scores)
 
                 # OPTIMIZATION: Only run expensive overlap detection on busy frames every 3 frames
                 # This reduces processing time by ~40% with minimal accuracy impact
@@ -1386,6 +1436,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                         turn_types_by_id, detected_classes, class_counts_by_id,
                         LINES, is_entering_from_outside, classify_turn_from_lines,
                         track_interpolator, counts=counts,
+                        size=(float(box[2] - box[0]), float(box[3] - box[1])),
                     )
 
             # Pedestrian/bicycle model inference (delegated to PedestrianProcessor)
@@ -1488,6 +1539,9 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
                 crossed_lines_by_id, turn_types_by_id, classify_turn_from_lines,
             )
             flush_minute_vehicles(current_frame)
+            if current_frame % 150 == 0:
+                classify_settled_crops(current_frame)
+                _HISTORY.settle(current_frame)
 
             # Progress tracking
             current_frame += 1
@@ -1500,6 +1554,10 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     if _H1_SECS > 0:
         print(f"🔁 Terminal-crossing recovery: {_H1_RECOVERED} movements "
               f"({_recovered} on the final sweep), reach {_H1_SECS}s")
+    classify_settled_crops(current_frame, final=True)
+    if vehicle_clip is not None:
+        print(f"🔎 Vehicle CLIP: {len(clip_probs)} filed vehicles scored")
+        vehicle_clip.release()
 
     # Send final 100% progress
     if progress_callback:
@@ -1541,6 +1599,31 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     # Usar entry_counted_ids para el conteo total (solo vehículos que entraron desde afuera)
     total_count = len(entry_counted_ids)
 
+    clip_reclassified = 0
+    recovered_movements = Counter()
+    recovery_stats = {}
+    # Every minute row is still buffered, so an exception here would lose the whole video's report;
+    # on failure the rows go out as the line logic filed them.
+    if minute_tracker is not None:
+        try:
+            for frame_no, vehicle_id, vehicle_class, origin, turn in filed_vehicles:
+                new_class = clip_override(vehicle_class, clip_probs.get(vehicle_id),
+                                          artic_subtype_by_id.get(vehicle_id))
+                if new_class != vehicle_class and minute_tracker.reclassify_vehicle(
+                        frame_no, vehicle_class, new_class, origin, turn):
+                    clip_reclassified += 1
+            # Reads detected_classes BEFORE the vote below rewrites them: recovered movements take
+            # the entry-time class, as measured.
+            recovered_movements, recovery_stats = recover_unattributed(
+                _HISTORY, minute_tracker, entry_counted_ids, turn_types_by_id, crossing_timestamps,
+                detected_classes, class_counts_by_id, LINES, filed_vehicles, classify_turn_from_lines,
+                polyline_crosses, _INTERSECTION_CENTER,
+            )
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            print("⚠️ Class check / unattributed recovery failed; minute rows sent as filed")
+    _HISTORY = None
 
     # Class vote finalization: replace the entry-time label with the track-life
     # confidence-weighted winner (must run BEFORE the FHWA refinement below,
@@ -1588,6 +1671,10 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     else:
         axle_detection_stats["success_rate"] = None
 
+    for _oid, _probs in clip_probs.items():
+        if _oid in detected_classes:
+            detected_classes[_oid] = clip_override(detected_classes[_oid], _probs, artic_subtype_by_id.get(_oid))
+
     # Convert detected_classes from {obj_id: class_name} to {class_name: count}
     class_summary = Counter(detected_classes.values())
     
@@ -1629,6 +1716,14 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     # keep the raw observation — entry_vehicles is this estimate's own input.
     imputed_vehicles = 0
     raw_turn_total = sum(turns_dict.values())
+    if recovered_movements:
+        for (vehicle_class, origin, turn), n in recovered_movements.items():
+            legs = vehicles.setdefault(vehicle_class, {})
+            legs.setdefault(origin, {"straight": 0, "left": 0, "right": 0, "u-turn": 0})
+            legs[origin][turn] = legs[origin].get(turn, 0) + n
+        recompute_totals(vehicles)
+        turns_dict = {t: sum(d.get(t, 0) for d in vehicles["total"].values())
+                      for t in ("left", "right", "straight", "u-turn")}
     if _IMPUTE_ON:
         video_observed = sum(v for d in vehicles.get("total", {}).values()
                              for v in d.values())
@@ -1688,6 +1783,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
         "unclassified_tracks": unclassified_tracks,
         "imputed_vehicles": imputed_vehicles,
         "terminal_recoveries": _H1_RECOVERED,
+        "attribution_recovery": recovery_stats,
+        "clip_reclassified": clip_reclassified,
 
         "validation": {
             "total_vehicles": total_count,
