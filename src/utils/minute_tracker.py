@@ -268,6 +268,23 @@ class MinuteTracker:
                    for turns in (m.get("vehicles", {}).get("total") or {}).values()
                    for v in turns.values())
 
+    def reclassify_vehicle(self, frame_number: int, old_class: str, new_class: str,
+                           origin_direction: str, turn_type: str) -> bool:
+        """Move one filed vehicle to another class block of its minute row; totals are class-blind.
+        Returns False when no such vehicle is on file."""
+        row = self.minute_data.get(self.calculate_minute_from_frame(frame_number))
+        vehicles = row.get("vehicles", {}) if row else {}
+        cell = vehicles.get(old_class, {}).get(origin_direction, {})
+        if cell.get(turn_type, 0) <= 0:
+            return False
+        cell[turn_type] -= 1
+        if not any(v for turns in vehicles[old_class].values() for v in turns.values()):
+            del vehicles[old_class]
+        if new_class not in vehicles:
+            vehicles[new_class] = self._create_empty_direction_structure()
+        vehicles[new_class][origin_direction][turn_type] += 1
+        return True
+
     def apply_imputation(self, add: float) -> int:
         """Distribute `add` estimated vehicles over every buffered minute."""
         # sorted(): cell order decides remainder tie-breaks, so it must not depend
