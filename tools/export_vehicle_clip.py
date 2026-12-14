@@ -4,7 +4,10 @@ Needs the `clip` package (OpenAI CLIP) where it runs; the processor image does n
 are computed on the device the thresholds were measured on (Apple MPS, half precision), so the file
 reproduces proc-iter-tmc/r1212/clip_classify.py exactly.
 
-    python tools/export_vehicle_clip.py out.pt
+The optional probe is a linear head over the same image embeddings, trained on labeled crops by
+proc-iter-tmc/r1214/export_probe.py (weight [classes, 768], bias, classes).
+
+    python tools/export_vehicle_clip.py out.pt [probe.pt]
     aws s3 cp out.pt s3://<bucket>/models/clip_vehicle_vitl14.pt
 """
 import sys
@@ -24,7 +27,7 @@ PROMPTS = {
 TEMPLATE = "a traffic camera photo of {}"
 
 
-def main(out_path):
+def main(out_path, probe_path=None):
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     model, _ = clip.load("ViT-L/14", device=device)
     names = [c for c, ps in PROMPTS.items() for _p in ps]
@@ -41,14 +44,18 @@ def main(out_path):
         heads=v.conv1.out_channels // 64,
         output_dim=v.proj.shape[1],
     )
-    torch.save({
+    ck = {
         "config": config,
         "visual": {k: t.detach().cpu() for k, t in v.state_dict().items()},
         "text_features": tf.cpu(),
         "prompt_classes": names,
-    }, out_path)
+    }
+    if probe_path:
+        p = torch.load(probe_path, map_location="cpu")
+        ck["probe"] = {"weight": p["weight"].float(), "bias": p["bias"].float(), "classes": list(p["classes"])}
+    torch.save(ck, out_path)
     print(out_path, config, len(names), "prompts")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:3])
