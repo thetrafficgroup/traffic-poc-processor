@@ -353,6 +353,7 @@ def recover_unattributed(history, minute_tracker, entry_counted_ids, turn_types_
         "paired_fragments": len(pair_adds),
         "estimate_ratio": round(estimate_ratio, 4),
         "estimated_vehicles": sum(step3.values()) - len(pair_adds) if estimate_on else 0,
+        "estimate_applied": estimate_on,
     }
     print(f"🧩 Unattributed recovery: births {len(births)} ({birth_ratio:.1%}, "
           f"{'applied' if birth_ratio >= BIRTH_GATE else f'below {BIRTH_GATE:.0%}'}), "
