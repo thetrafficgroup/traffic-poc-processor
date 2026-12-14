@@ -9,6 +9,8 @@ Measured on 14 hand-counted hours: truck-share accuracy 53.7 -> 68.3 (design), -
 
 Weights (models/clip_vehicle_vitl14.pt, built by tools/export_vehicle_clip.py): the OpenAI ViT-L/14
 image encoder plus the text embeddings of PROMPTS, precomputed, so no tokenizer or text tower ships.
+An optional `probe` (round 12-14) is a linear head over the same embeddings, trained on labeled crops;
+it scores beside zero-shot from the same image pass, and the TMC processor picks one head per video.
 The encoder below is adapted from openai/CLIP model.py (MIT licence).
 """
 import io
@@ -163,6 +165,10 @@ class VehicleClip:
         self.text = ck["text_features"].float().to(device)
         self.prompt_classes = list(ck["prompt_classes"])
         self.classes = list(OrderedDict.fromkeys(self.prompt_classes))
+        probe = ck.get("probe")
+        self.probe = None if probe is None else (
+            probe["weight"].float().to(device), probe["bias"].float().to(device), list(probe["classes"]))
+        self.heads = ["zero_shot"] + (["probe"] if self.probe else [])
         n = vit.input_resolution
         self.prep = Compose([
             Resize(n, interpolation=InterpolationMode.BICUBIC), CenterCrop(n), ToTensor(),
@@ -180,21 +186,27 @@ class VehicleClip:
             d = dict.fromkeys(self.classes, 0.0)
             for cls, v in zip(self.prompt_classes, row):
                 d[cls] += v
-            out.append(d)
+            out.append({"zero_shot": d})
+        if self.probe:
+            w, b, classes = self.probe
+            for d, row in zip(out, (f @ w.T + b).softmax(dim=-1).cpu().tolist()):
+                d["probe"] = dict(zip(classes, row))
         return out
 
     def class_probs(self, crops_by_track):
-        """{track: [jpeg]} -> {track: {class: prob}}, each track's crops averaged."""
+        """{track: [jpeg]} -> {track: {head: {class: prob}}}, each track's crops averaged per head."""
         flat = [(tid, j) for tid, jpegs in crops_by_track.items() for j in jpegs]
         sums = {}
         for i in range(0, len(flat), _BATCH):
             chunk = flat[i:i + _BATCH]
-            for (tid, _j), probs in zip(chunk, self._crop_probs([j for _t, j in chunk])):
-                acc = sums.setdefault(tid, [dict.fromkeys(self.classes, 0.0), 0])
-                for cls, v in probs.items():
-                    acc[0][cls] += v
+            for (tid, _j), by_head in zip(chunk, self._crop_probs([j for _t, j in chunk])):
+                acc = sums.setdefault(tid, [{h: dict.fromkeys(self.classes, 0.0) for h in by_head}, 0])
+                for h, probs in by_head.items():
+                    for cls, v in probs.items():
+                        acc[0][h][cls] += v
                 acc[1] += 1
-        return {tid: {c: v / n for c, v in s.items()} for tid, (s, n) in sums.items()}
+        return {tid: {h: {c: v / n for c, v in s.items()} for h, s in heads.items()}
+                for tid, (heads, n) in sums.items()}
 
     def release(self):
         del self.vit

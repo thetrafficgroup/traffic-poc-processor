@@ -679,7 +679,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
         except Exception as e:
             print(f"⚠️ Vehicle CLIP unavailable, filed classes stay the detector's: {e}")
     vehicle_crops = VehicleCrops(settle_frames=max(300, int(6 * fps))) if vehicle_clip else None
-    clip_probs = {}     # filed track -> {class: CLIP probability}
+    clip_probs = {}     # filed track -> {head: {class: CLIP probability}}
     pending_crops = {}  # filed track -> [jpeg], waiting for a full CLIP batch
 
     # CRITICAL: Strip crosswalks from LINES_DATA before line-parsing loop.
@@ -1604,25 +1604,39 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
     recovery_stats = {}
     # Every minute row is still buffered, so an exception here would lose the whole video's report;
     # on failure the rows go out as the line logic filed them.
+    clip_head = "zero_shot"
     if minute_tracker is not None:
         try:
-            for frame_no, vehicle_id, vehicle_class, origin, turn in filed_vehicles:
-                new_class = clip_override(vehicle_class, clip_probs.get(vehicle_id),
-                                          artic_subtype_by_id.get(vehicle_id))
-                if new_class != vehicle_class and minute_tracker.reclassify_vehicle(
-                        frame_no, vehicle_class, new_class, origin, turn):
-                    clip_reclassified += 1
             # Reads detected_classes BEFORE the vote below rewrites them: recovered movements take
-            # the entry-time class, as measured.
+            # the entry-time class, as measured. Running it before the class check changes no count:
+            # a reclassification moves one vehicle between classes within the same minute cell.
             recovered_movements, recovery_stats = recover_unattributed(
                 _HISTORY, minute_tracker, entry_counted_ids, turn_types_by_id, crossing_timestamps,
                 detected_classes, class_counts_by_id, LINES, filed_vehicles, classify_turn_from_lines,
                 polyline_crosses, _INTERSECTION_CENTER,
             )
+            # The probe head won on videos where detection held up (round 12-14: 127 vs 78 of 200
+            # hand-labeled disagreements); where the estimate had to stand in for a detection collapse
+            # (sun glare, dawn) zero-shot's calls matched the manual bins better.
+            if vehicle_clip is not None and "probe" in vehicle_clip.heads and not recovery_stats["estimate_applied"]:
+                clip_head = "probe"
         except Exception:
             import traceback
             traceback.print_exc()
-            print("⚠️ Class check / unattributed recovery failed; minute rows sent as filed")
+            print("⚠️ Unattributed recovery failed; minute rows keep the vehicles the line logic filed")
+        try:
+            for frame_no, vehicle_id, vehicle_class, origin, turn in filed_vehicles:
+                new_class = clip_override(vehicle_class, clip_probs.get(vehicle_id, {}).get(clip_head),
+                                          artic_subtype_by_id.get(vehicle_id))
+                if new_class != vehicle_class and minute_tracker.reclassify_vehicle(
+                        frame_no, vehicle_class, new_class, origin, turn):
+                    clip_reclassified += 1
+            if clip_probs:
+                print(f"🔎 Vehicle CLIP head: {clip_head}, {clip_reclassified} filed vehicles reclassified")
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            print("⚠️ Class check failed; minute rows keep the filed classes")
     _HISTORY = None
 
     # Class vote finalization: replace the entry-time label with the track-life
@@ -1673,7 +1687,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", video_uuid=None,
 
     for _oid, _probs in clip_probs.items():
         if _oid in detected_classes:
-            detected_classes[_oid] = clip_override(detected_classes[_oid], _probs, artic_subtype_by_id.get(_oid))
+            detected_classes[_oid] = clip_override(detected_classes[_oid], _probs.get(clip_head),
+                                                   artic_subtype_by_id.get(_oid))
 
     # Convert detected_classes from {obj_id: class_name} to {class_name: count}
     class_summary = Counter(detected_classes.values())
