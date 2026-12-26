@@ -6,6 +6,7 @@ from shapely.geometry import Point, Polygon, LineString, box as shapely_box
 from ultralytics import YOLO
 from collections import OrderedDict, Counter, defaultdict, deque
 from .atr_minute_tracker import ATRMinuteTracker
+from .lane_direction import LaneDirection
 from .sahi_helper import sliced_predict, derive_lane_region
 import sys
 import os
@@ -199,6 +200,77 @@ def _wheels_anchor_zenith(box, vp):
     return int(vp_x + (top_cx - vp_x) * t), int(y2)
 
 
+_ANCHOR_KS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40)
+
+
+class _AnchorCalibrator:
+    """ATR_ANCHOR_AUTO=1: lane anchor raised k bbox-heights above the bottom edge. On side views the
+    bottom-centre lands in the nearer lane. k is picked per video without ground truth: the grid value whose
+    anchors sit deepest inside their lanes (distance to the lane edge as a share of the lane's half-width, 0
+    outside every lane), re-picked as more boxes arrive."""
+    FIRST, EVERY, KEEP = 1500, 3000, 6000
+    GUARD_N, GUARD_REL, GUARD_ABS = 5, 0.10, 0.005
+
+    def __init__(self):
+        self.on = False
+        self.lane_only = False
+        self.sink = None
+
+    def register(self, lane_polygons):
+        """Per video, with the unbuffered lane polygons; resets state and reads the env switch."""
+        self.on = os.environ.get("ATR_ANCHOR_AUTO", "1") == "1"
+        # Lane lookup only: the finish-line test, position dedup and track velocity keep the box bottom.
+        self.lane_only = self.on and os.environ.get("ATR_ANCHOR_LANE_ONLY", "1") == "1"
+        # Raise the anchor only on a clear, lasting signal: the mean scores of the last GUARD_N calibrations must beat
+        # the box bottom by GUARD_REL of its score. Without it, cameras with no real side-view lean (MD 43 Test 6)
+        # flicker between k values on noise and move vehicles across lanes.
+        self.guard = self.on and os.environ.get("ATR_ANCHOR_GUARD", "1") == "1"
+        self.history = deque(maxlen=self.GUARD_N)
+        self.k = 0.0
+        self.seen = 0
+        self.boxes = deque(maxlen=self.KEEP)
+        self.lanes = [(poly, poly.area / (poly.length / 2) / 2) for _, poly in lane_polygons if poly.length]
+        self.sink = None
+
+    def _centring(self, k):
+        total = 0.0
+        for x1, y1, x2, y2 in self.boxes:
+            pt = Point((x1 + x2) / 2, y2 - k * (y2 - y1))
+            for poly, half_w in self.lanes:
+                if poly.covers(pt):
+                    total += min(1.0, poly.exterior.distance(pt) / half_w)
+                    break
+        return total / max(1, len(self.boxes))
+
+    def _calibrate(self):
+        scores = {k: self._centring(k) for k in _ANCHOR_KS}
+        self.k = max(_ANCHOR_KS, key=scores.get)
+        if self.guard:
+            self.history.append(scores)
+            mean = {k: sum(h[k] for h in self.history) / len(self.history) for k in _ANCHOR_KS}
+            best = max(_ANCHOR_KS, key=mean.get)
+            self.k = best if mean[best] - mean[0.0] >= max(self.GUARD_ABS, self.GUARD_REL * mean[0.0]) else 0.0
+        if self.sink:
+            self.sink(k=self.k, n_boxes=self.seen, scores={f"{k:.2f}": round(v, 4) for k, v in scores.items()})
+
+    def anchor(self, box):
+        x1, y1, x2, y2 = (float(v) for v in box)
+        self.boxes.append((x1, y1, x2, y2))
+        self.seen += 1
+        if self.seen >= self.FIRST and (self.seen - self.FIRST) % self.EVERY == 0:
+            self._calibrate()
+        if self.lane_only:
+            return int((x1 + x2) / 2), int(y2)
+        return self.lane_point(box)
+
+    def lane_point(self, box):
+        x1, y1, x2, y2 = (float(v) for v in box)
+        return int((x1 + x2) / 2), int(y2 - self.k * (y2 - y1))
+
+
+_ANCHOR = _AnchorCalibrator()
+
+
 def get_wheels_position(box):
     """Get the wheel-anchor point of the bounding box.
 
@@ -211,6 +283,8 @@ def get_wheels_position(box):
     See zenith_vp_demo.html for the geometric intuition."""
     if _ZENITH_VP is not None:
         return _wheels_anchor_zenith(box, _ZENITH_VP)
+    if _ANCHOR.on:
+        return _ANCHOR.anchor(box)
     x1, y1, x2, y2 = box
     return int((x1 + x2) / 2), int(y2)
 
@@ -362,6 +436,8 @@ def find_vehicle_lane_with_source(cx, cy, wx, wy, lane_polygons_buffered, bbox=N
     applied by the caller (it lives outside this function), so 'sticky' is never
     returned here.
     """
+    if _ANCHOR.lane_only and bbox is not None and wx is not None:
+        wx, wy = _ANCHOR.lane_point(bbox)
     if wx is not None and wy is not None:
         wheels_point = Point(wx, wy)
         for lane_id, poly in lane_polygons_buffered:
@@ -429,6 +505,9 @@ REBIRTH_MIN_ROAD_LUMA = 20
 # native size lost 7-24% of vehicles, and at streetlit night (MASS 21:00, 22:15) the area vote
 # turned headlight-swollen boxes into single-unit trucks (round 2, 2026-11-17).
 DAY_MIN_ROAD_LUMA = 50
+# Whole-frame brightness for the big-still gate: a shaded road reads 38-46 on a sunny morning (Broening Test8
+# 07:30) while the frame reads ~107; IR night (US 301) and unlit or streetlit night read 13-33.
+FRAME_BRIGHT_MIN_LUMA = 60
 # A long truck crawling or stopped on the finish line gets new track ids as the detector switches
 # between cab, container and whole-rig boxes; each new id is born on the line and counts again.
 # A track born on the line whose box sits inside a counted track still matched at or after that
@@ -441,8 +520,13 @@ SAME_VEHICLE_OVERLAP_THRESH = 0.85  # of the smaller box
 # - Static repeat: a box that never moved, on the spot where 3+ other never-moving tracks touched the line
 #   in the last minute, is a phantom (Broening Test7: one empty-road box counted 58 times in 7 min).
 # - Frame edge: a box cut by the frame border has no reliable bottom-centre (near-camera trucks, corner phantoms).
-# - Direction: each lane learns its travel direction from tracks that crossed; a track whose last second of
-#   motion runs against it is oncoming traffic or a track that switched vehicles (I-695 night: far-roadway
+# - Big still box: low sun on foliage draws truck-sized boxes that are born on the line, never move, and shift
+#   place too often for the static-repeat gate (Broening Test8 07:30: 139 counts for 48 vehicles). A real truck
+#   that stops on the line counts once it moves. Only for tracks born on the line, not from the frame border,
+#   in a bright frame: holding trucks that arrive from upstream counted them twice later (Broening 1039), and
+#   in the dark or on IR the detector finds real trucks late and mid-frame (I-695 dawn, US 301) (round 2026-12-21).
+# - Direction: each lane learns its travel direction from its tracks (lane_direction.py); a track whose last
+#   second of motion runs against it is oncoming traffic or a track that switched vehicles (I-695 night: far-roadway
 #   headlights, +64% -> +2%). The last second, not the whole track, so a switched track is judged on the
 #   vehicle now at the line.
 STATIC_REPEAT_MIN = int(os.environ.get("ATR_STATIC_REPEAT", "3"))  # 0 = off
@@ -454,8 +538,12 @@ EDGE_MARGIN_PX = 2
 DIRECTION_CHECK_ENABLED = os.environ.get("ATR_DIRECTION_CHECK", "1") == "1"
 DIRECTION_WINDOW_S = 1.0
 DIRECTION_MIN_MOVE_H = 0.5   # box heights of motion before a direction is judged or learned
-DIRECTION_MIN_SAMPLES = 5
-DIRECTION_SAMPLES = 50
+BIG_STILL_SPAN_H = float(os.environ.get("ATR_BIG_STILL_SPAN", "1.0"))  # box heights of motion before it may count; 0 = off
+BIG_STILL_MIN_AREA = 0.10     # of the frame
+BIG_STILL_EXEMPT_EDGE = os.environ.get("ATR_BIG_STILL_EXEMPT_EDGE", "1") == "1"
+BIG_STILL_LIT_ONLY = os.environ.get("ATR_BIG_STILL_LIT_ONLY", "1") == "1"
+BIG_STILL_BORN_ON_LINE = os.environ.get("ATR_BIG_STILL_BORN_ON_LINE", "1") == "1"
+BIG_STILL_ALONG_LANE = os.environ.get("ATR_BIG_STILL_MODE", "span") == "lane"  # net travel along the lane instead of max span
 
 
 def _box_iou(a, b):
@@ -505,9 +593,11 @@ class _RoadLuma:
         self.polys = [np.array(poly.exterior.coords, dtype=np.int32) for _, poly in lane_polygons]
         self.every = max(1, int(round(fps or 1)))
         self.samples = deque(maxlen=30)
+        self.frame_samples = deque(maxlen=30)
         self.mask = None
         self.lit = True
         self.day = True
+        self.frame_bright = True
 
     def update(self, frame, frame_count):
         if self.samples and frame_count % self.every:
@@ -519,6 +609,8 @@ class _RoadLuma:
             return
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         self.samples.append(cv2.mean(gray, mask=self.mask)[0])
+        self.frame_samples.append(cv2.mean(gray)[0])
+        self.frame_bright = float(np.median(self.frame_samples)) >= FRAME_BRIGHT_MIN_LUMA
         med = float(np.median(self.samples))
         self.lit = med >= REBIRTH_MIN_ROAD_LUMA
         self.day = med >= DAY_MIN_ROAD_LUMA
@@ -581,6 +673,9 @@ class _ATRDebugEmitter:
         payload = {"event": "run_config", "video_uuid": self.video_uuid}
         payload.update(fields)
         self._emit(payload)
+
+    def emit_anchor_calibration(self, **fields):
+        self._emit({"event": "anchor_calibration", **fields})
 
     # ---------------- diagnostic-frame trigger ----------------
     def is_diagnostic_frame(self, detections_map, objects_dict):
@@ -997,6 +1092,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
     for lane in lanes:
         lane["points"] = dict_points_to_tuples(lane["points"])
     lane_polygons = [(lane["id"], Polygon(lane["points"])) for lane in lanes]
+    _ANCHOR.register(lane_polygons)
     lane_counts = {lane_id: 0 for lane_id, _ in lane_polygons}
     # Cache buffered polygons for performance optimization
     lane_polygons_buffered = [(lane_id, polygon.buffer(0)) for lane_id, polygon in lane_polygons]
@@ -1020,10 +1116,11 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
     previous_positions = {}
     last_known_lane = {}
     born_on_line_by_id = {}
+    born_on_line_at_birth = {}  # kept after the count pops born_on_line_by_id (big-still gate)
     counted_box_by_id = {}  # counted track -> (last matched bbox, frame), for the same-vehicle merge
     motion_by_id = {}       # track -> birth anchor, max span, last frame, last second of anchors (count gates)
     still_box_by_id = {}    # never-moved track -> (box, frame) at its first line touch (static-repeat gate)
-    lane_dirs = {}          # lane -> recent unit travel directions (direction gate)
+    lane_direction = LaneDirection({lane["id"]: lane["points"] for lane in lanes})
     recently_counted_bboxes = []  # [(bbox_tuple, frame_count)] for overlap dedup
     recently_counted_positions = []  # [(lane_id, cx, cy, frame_count)] for position dedup
     recently_counted_tracks = []  # [(object_id, lane_id, bbox, velocity, frame_count)] for re-birth dedup
@@ -1039,6 +1136,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
 
     # Overcount-diagnosis emitter — gated on ATR_COUNT_DEBUG=1.
     debug_emitter = _ATRDebugEmitter(video_uuid, fps, finish_linestring)
+    _ANCHOR.sink = debug_emitter.emit_anchor_calibration
     debug_emitter.emit_run_config(
         fps=float(fps) if fps else None,
         total_frames=int(total_frames),
@@ -1222,7 +1320,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         ax, ay = (float(bbox[0]) + float(bbox[2])) / 2, float(bbox[3])
         m = motion_by_id.get(objectID)
         if m is None:
-            m = motion_by_id[objectID] = {"birth": (ax, ay), "span": 0.0, "last": frame_count, "recent": deque()}
+            m = motion_by_id[objectID] = {"birth": (ax, ay), "birth_box": tuple(float(v) for v in bbox), "span": 0.0, "last": frame_count, "recent": deque()}
         m["span"] = max(m["span"], ((ax - m["birth"][0]) ** 2 + (ay - m["birth"][1]) ** 2) ** 0.5)
         m["last"] = frame_count
         m["recent"].append((frame_count, ax, ay))
@@ -1232,8 +1330,10 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
             horizon = frame_count - STATIC_WINDOW_S * (fps or 10)
             for oid in [o for o, v in motion_by_id.items() if v["last"] < horizon]:
                 del motion_by_id[oid]
+                born_on_line_at_birth.pop(oid, None)
             for oid in [o for o, (_, f) in still_box_by_id.items() if f < horizon]:
                 del still_box_by_id[oid]
+            lane_direction.forget_before(horizon)
 
     def _track_span(objectID):
         m = motion_by_id.get(objectID)
@@ -1249,7 +1349,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         still_box_by_id.setdefault(objectID, (b, frame_count))
         return prior >= STATIC_REPEAT_MIN
 
-    def _moving_against_lane(objectID, lane_id, bbox):
+    def _moving_against_lane(objectID, lane_id, bbox, frame_count):
         m = motion_by_id.get(objectID)
         if not m or len(m["recent"]) < 2:
             return False
@@ -1258,15 +1358,22 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         n = (dx * dx + dy * dy) ** 0.5
         if n < DIRECTION_MIN_MOVE_H * max(1.0, float(bbox[3]) - float(bbox[1])):
             return False
-        ref = lane_dirs.setdefault(lane_id, [])
-        if len(ref) >= DIRECTION_MIN_SAMPLES:
-            mx = float(np.median([r[0] for r in ref]))
-            my = float(np.median([r[1] for r in ref]))
-            if dx * mx + dy * my < 0:
-                return True
-        ref.append((dx / n, dy / n))
-        del ref[:-DIRECTION_SAMPLES]
-        return False
+        return lane_direction.is_against(objectID, lane_id, dx, dy, frame_count, road_luma.day)
+
+    def _is_big_still(objectID, bbox, lane_id, frame_shape):
+        w, h = float(bbox[2]) - float(bbox[0]), float(bbox[3]) - float(bbox[1])
+        if w * h < BIG_STILL_MIN_AREA * frame_shape[0] * frame_shape[1]:
+            return False
+        if BIG_STILL_LIT_ONLY and not road_luma.frame_bright:
+            return False
+        if BIG_STILL_BORN_ON_LINE and not born_on_line_at_birth.get(objectID, False):
+            return False
+        m = motion_by_id.get(objectID)
+        if BIG_STILL_EXEMPT_EDGE and m and _clipped_by_frame(m["birth_box"], frame_shape):
+            return False
+        if BIG_STILL_ALONG_LANE:
+            return not m or lane_direction.travel(lane_id, m["birth"], m["recent"][-1][1:]) < BIG_STILL_SPAN_H * h
+        return _track_span(objectID) < BIG_STILL_SPAN_H * h
 
     def _count_gate(objectID, bbox, lane_id, frame_shape, frame_count):
         """Why this line touch must wait (None = it may count). Order matters: the gates learn as they run."""
@@ -1274,9 +1381,11 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
             return None
         if STATIC_REPEAT_MIN and _is_static_repeat(objectID, bbox, frame_count):
             return "static_repeat"
+        if BIG_STILL_SPAN_H and _is_big_still(objectID, bbox, lane_id, frame_shape):
+            return "big_still"
         if EDGE_DEFER_ENABLED and _clipped_by_frame(bbox, frame_shape):
             return "frame_edge"
-        if DIRECTION_CHECK_ENABLED and _moving_against_lane(objectID, lane_id, bbox):
+        if DIRECTION_CHECK_ENABLED and _moving_against_lane(objectID, lane_id, bbox, frame_count):
             return "against_lane"
         return None
 
@@ -1286,6 +1395,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
             counted_box_by_id[objectID] = (tuple(bbox), frame_count)
         elif objectID not in born_on_line_by_id and finish_linestring is not None:
             born_on_line_by_id[objectID] = shapely_box(*bbox).intersects(finish_linestring)
+            born_on_line_at_birth[objectID] = born_on_line_by_id[objectID]
 
     def _register_count(objectID, bbox, frame_count):
         """Counted tracks this new count may duplicate. Whether one of them is still matched at or
