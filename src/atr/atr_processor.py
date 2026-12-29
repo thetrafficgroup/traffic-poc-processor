@@ -544,6 +544,24 @@ BIG_STILL_EXEMPT_EDGE = os.environ.get("ATR_BIG_STILL_EXEMPT_EDGE", "1") == "1"
 BIG_STILL_LIT_ONLY = os.environ.get("ATR_BIG_STILL_LIT_ONLY", "1") == "1"
 BIG_STILL_BORN_ON_LINE = os.environ.get("ATR_BIG_STILL_BORN_ON_LINE", "1") == "1"
 BIG_STILL_ALONG_LANE = os.environ.get("ATR_BIG_STILL_MODE", "span") == "lane"  # net travel along the lane instead of max span
+# Born hold: a track first seen on the line waits until it moves. A vehicle stopped on the line (queue) is
+# re-detected under a new id every few seconds, and each new id used to count.
+# Line anchor (per video, lines_data["line_anchor"]): a box that reaches the line only with its far edge waits until
+# its bottom-centre comes near it. Off by default: it costs US 301, MD 43 and MASS, where boxes cross the line high.
+# Occlusion recovery is off: no scored footage has hidden-at-the-line vehicles.
+BORN_HOLD = os.environ.get("ATR_BORN_HOLD", "1") == "1"
+BORN_HOLD_SPAN_H = float(os.environ.get("ATR_BORN_HOLD_SPAN", "0.5"))
+# Speed instead of distance: MASS re-detects moving cars on the line for 2-5 frames at 10 fps (>= 0.4 box heights/s);
+# a stopped vehicle re-detected on the line drifts < 0.4 box heights/s.
+BORN_HOLD_SPEED_H = float(os.environ.get("ATR_BORN_HOLD_SPEED", "0.5"))
+BORN_HOLD_MIN_SPAN_H = 0.15
+LINE_ANCHOR_F = float(os.environ.get("ATR_LINE_ANCHOR", "0"))
+OCCL_RECOVER = os.environ.get("ATR_OCCL_RECOVER", "0") == "1"
+OCCL_MIN_AREA = 0.02         # of the frame: a car on the line is ~1%, the trucks that hid vehicles 3-25%
+OCCL_COVER = 0.5             # share of the lane's line segment the box must cover
+OCCL_HOLD_S = 2.0            # a vehicle hidden at the line shows up past it within ~2 s of the cover
+OCCL_GUARD_S = 3.0           # a counted vehicle seen this recently near the birth box is the same vehicle
+OCCL_MIN_VOTES = 5           # counted tracks per lane before its upstream side is trusted
 
 
 def _box_iou(a, b):
@@ -1093,6 +1111,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         lane["points"] = dict_points_to_tuples(lane["points"])
     lane_polygons = [(lane["id"], Polygon(lane["points"])) for lane in lanes]
     _ANCHOR.register(lane_polygons)
+    line_anchor_f = float(LINES_DATA.get("line_anchor") or LINE_ANCHOR_F)
     lane_counts = {lane_id: 0 for lane_id, _ in lane_polygons}
     # Cache buffered polygons for performance optimization
     lane_polygons_buffered = [(lane_id, polygon.buffer(0)) for lane_id, polygon in lane_polygons]
@@ -1320,7 +1339,7 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
         ax, ay = (float(bbox[0]) + float(bbox[2])) / 2, float(bbox[3])
         m = motion_by_id.get(objectID)
         if m is None:
-            m = motion_by_id[objectID] = {"birth": (ax, ay), "birth_box": tuple(float(v) for v in bbox), "span": 0.0, "last": frame_count, "recent": deque()}
+            m = motion_by_id[objectID] = {"birth": (ax, ay), "birth_box": tuple(float(v) for v in bbox), "born": frame_count, "span": 0.0, "last": frame_count, "recent": deque()}
         m["span"] = max(m["span"], ((ax - m["birth"][0]) ** 2 + (ay - m["birth"][1]) ** 2) ** 0.5)
         m["last"] = frame_count
         m["recent"].append((frame_count, ax, ay))
@@ -1375,6 +1394,87 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
             return not m or lane_direction.travel(lane_id, m["birth"], m["recent"][-1][1:]) < BIG_STILL_SPAN_H * h
         return _track_span(objectID) < BIG_STILL_SPAN_H * h
 
+    def _is_born_still(objectID, bbox, frame_shape):
+        if not road_luma.frame_bright or not born_on_line_at_birth.get(objectID, False):
+            return False
+        m = motion_by_id.get(objectID)
+        if m and _clipped_by_frame(m["birth_box"], frame_shape):
+            return False
+        h = max(1.0, float(bbox[3]) - float(bbox[1]))
+        if not BORN_HOLD_SPEED_H:
+            return _track_span(objectID) < BORN_HOLD_SPAN_H * h
+        age = max((m["last"] - m["born"]) / (fps or 10), 1.0 / (fps or 10)) if m else 1.0
+        span = _track_span(objectID) / h
+        still = span < BORN_HOLD_MIN_SPAN_H or span / age < BORN_HOLD_SPEED_H
+        if still:
+            born_held.add(objectID)
+        return still
+
+    born_held = set()
+    line_normal = None
+    if finish_line and len(finish_line) == 2:
+        _dx, _dy = finish_line[1][0] - finish_line[0][0], finish_line[1][1] - finish_line[0][1]
+        _n = (_dx * _dx + _dy * _dy) ** 0.5 or 1.0
+        line_normal = (-_dy / _n, _dx / _n)
+
+    def _anchor_off_line(bbox):
+        if finish_linestring is None or line_normal is None:
+            return False
+        w, h = float(bbox[2]) - float(bbox[0]), float(bbox[3]) - float(bbox[1])
+        extent = abs(line_normal[0]) * w + abs(line_normal[1]) * h
+        anchor = Point((float(bbox[0]) + float(bbox[2])) / 2, float(bbox[3]))
+        return finish_linestring.distance(anchor) > line_anchor_f * extent
+
+    line_segments = {}
+    if finish_linestring is not None:
+        for _lid, _poly in lane_polygons:
+            _seg = _poly.intersection(finish_linestring)
+            if not _seg.is_empty and _seg.length > 0:
+                line_segments[_lid] = _seg
+    line_cover_until = {}
+    upstream_votes = defaultdict(int)
+
+    def _note_line_cover(detections_map, frame_shape, frame_count):
+        min_area = OCCL_MIN_AREA * frame_shape[0] * frame_shape[1]
+        for data in detections_map.values():
+            x1, y1, x2, y2 = (float(v) for v in data[:4])
+            if (x2 - x1) * (y2 - y1) < min_area:
+                continue
+            b = shapely_box(x1, y1, x2, y2)
+            for lid, seg in line_segments.items():
+                if seg.intersection(b).length >= OCCL_COVER * seg.length:
+                    line_cover_until[lid] = frame_count + OCCL_HOLD_S * (fps or 10)
+
+    def _side(pt):
+        a, b = finish_line
+        return point_side_of_line(pt, a, b)
+
+    def _note_upstream(objectID, lane_id):
+        m = motion_by_id.get(objectID)
+        if OCCL_RECOVER and m and finish_line:
+            upstream_votes[lane_id] += 1 if _side(m["birth"]) > 0 else -1
+
+    def _occluded_recovery(objectID, bbox, lane_id, frame_count):
+        m = motion_by_id.get(objectID)
+        votes = upstream_votes.get(lane_id, 0)
+        if (m is None or bbox is None or abs(votes) < OCCL_MIN_VOTES or born_on_line_at_birth.get(objectID, True)
+                or line_cover_until.get(lane_id, -1) < m["born"]):
+            return False
+        downstream = -1 if votes > 0 else 1
+        if _side(m["birth"]) * downstream <= 0 or _side(m["recent"][-1][1:]) * downstream <= 0:
+            return False
+        h = float(bbox[3]) - float(bbox[1])
+        away = finish_linestring.distance(Point(*m["recent"][-1][1:])) - finish_linestring.distance(Point(*m["birth"]))
+        if away < max(0.5 * h, 6.0) or frame_count - m["born"] < 0.3 * (fps or 10):
+            return False
+        birth = shapely_box(*m["birth_box"])
+        for oid, (box, seen) in counted_box_by_id.items():
+            ref = shapely_box(*box)
+            mn = min(birth.area, ref.area)
+            if frame_count - seen <= OCCL_GUARD_S * (fps or 10) and mn > 0 and birth.intersection(ref).area / mn > 0.3:
+                return False
+        return not any(_box_iou(pb, m["birth_box"]) > STATIC_IOU for o, (pb, _) in still_box_by_id.items() if o != objectID)
+
     def _count_gate(objectID, bbox, lane_id, frame_shape, frame_count):
         """Why this line touch must wait (None = it may count). Order matters: the gates learn as they run."""
         if bbox is None:
@@ -1383,6 +1483,10 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
             return "static_repeat"
         if BIG_STILL_SPAN_H and _is_big_still(objectID, bbox, lane_id, frame_shape):
             return "big_still"
+        if BORN_HOLD and _is_born_still(objectID, bbox, frame_shape):
+            return "born_still"
+        if line_anchor_f and _anchor_off_line(bbox):
+            return "anchor_off_line"
         if EDGE_DEFER_ENABLED and _clipped_by_frame(bbox, frame_shape):
             return "frame_edge"
         if DIRECTION_CHECK_ENABLED and _moving_against_lane(objectID, lane_id, bbox, frame_count):
@@ -1676,6 +1780,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
 
                 # Update tracker
                 objects = tracker.update(np.array(input_centroids), input_bboxes if input_bboxes else None)
+                if OCCL_RECOVER:
+                    _note_line_cover(detections_map, frame.shape, frame_count)
 
                 # Diagnostic-frame trigger for D1/D2 emission
                 is_diag_frame = debug_emitter.is_diagnostic_frame(detections_map, objects)
@@ -1827,6 +1933,15 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                                 crossed = True
                                 cross_reason = "point_sign_change"
 
+                        if (not crossed and BORN_HOLD and BORN_HOLD_SPEED_H and objectID in born_held and bbox is not None
+                                and not _is_born_still(objectID, bbox, frame.shape)):
+                            crossed = True
+                            cross_reason = "born_moved"
+
+                        if not crossed and OCCL_RECOVER and _occluded_recovery(objectID, bbox, lane_id, frame_count):
+                            crossed = True
+                            cross_reason = "occluded_recovery"
+
                         # Pre-compute nearest dedup state for D3 (independent of dominance).
                         nearest_bbox_diag = debug_emitter.compute_nearest_recent_bbox(
                             bbox, recently_counted_bboxes, frame_count, fps,
@@ -1912,6 +2027,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                                 )
 
                                 same_vehicle = _register_count(objectID, bbox, frame_count)
+
+                                _note_upstream(objectID, lane_id)
                                 if _late_class_frames > 0:
                                     pending_bookings.append((frame_count + _late_class_frames, objectID, lane_id, frame_count, class_name, road_luma.day, same_vehicle))
                                 elif _same_vehicle_live(same_vehicle, frame_count):
@@ -2092,6 +2209,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
 
             # Update tracker
             objects = tracker.update(np.array(input_centroids), input_bboxes if input_bboxes else None)
+            if OCCL_RECOVER:
+                _note_line_cover(detections_map, frame.shape, frame_count)
 
             # Diagnostic-frame trigger for D1/D2 emission
             is_diag_frame = debug_emitter.is_diagnostic_frame(detections_map, objects)
@@ -2240,6 +2359,15 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                             crossed = True
                             cross_reason = "point_sign_change"
 
+                    if (not crossed and BORN_HOLD and BORN_HOLD_SPEED_H and objectID in born_held and bbox is not None
+                            and not _is_born_still(objectID, bbox, frame.shape)):
+                        crossed = True
+                        cross_reason = "born_moved"
+
+                    if not crossed and OCCL_RECOVER and _occluded_recovery(objectID, bbox, lane_id, frame_count):
+                        crossed = True
+                        cross_reason = "occluded_recovery"
+
                     # Pre-compute nearest dedup state for D3 (independent of dominance).
                     nearest_bbox_diag = debug_emitter.compute_nearest_recent_bbox(
                         bbox, recently_counted_bboxes, frame_count, fps,
@@ -2325,6 +2453,8 @@ def process_video(VIDEO_PATH, LINES_DATA, MODEL_PATH="best.pt", progress_callbac
                             )
 
                             same_vehicle = _register_count(objectID, bbox, frame_count)
+
+                            _note_upstream(objectID, lane_id)
                             if _late_class_frames > 0:
                                 pending_bookings.append((frame_count + _late_class_frames, objectID, lane_id, frame_count, class_name, road_luma.day, same_vehicle))
                             elif _same_vehicle_live(same_vehicle, frame_count):
